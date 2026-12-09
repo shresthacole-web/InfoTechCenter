@@ -3,6 +3,13 @@ import tkinter as tk
 from datetime import datetime
 import math
 
+
+import json
+import threading
+import urllib.parse
+import urllib.request
+
+
 # =====================================
 # CAR INFOTAINMENT SYSTEM
 # =====================================
@@ -25,6 +32,11 @@ YELLOW = "#FFD700"
 
 current_screen = "startup"
 selected_song_label = None
+selected_song = None
+
+
+content_frame = None
+
 
 
 # =====================================
@@ -92,6 +104,76 @@ def create_header():
 
     line = tk.Frame(root, bg=DARK_GRAY, height=1)
     line.pack(fill="x", padx=45)
+
+
+
+def build_app_shell(active_tab):
+    """Build the persistent left-tab layout used by every main screen."""
+    global content_frame
+
+    clear_screen()
+    root.configure(bg=BLACK)
+    create_header()
+
+    body = tk.Frame(root, bg=BLACK)
+    body.pack(fill="both", expand=True)
+
+    sidebar = tk.Frame(body, bg="#101010", width=205)
+    sidebar.pack(side="left", fill="y")
+    sidebar.pack_propagate(False)
+
+    tk.Label(
+        sidebar,
+        text="CONTROL CENTER",
+        font=("Arial", 9, "bold"),
+        fg=GRAY,
+        bg="#101010"
+    ).pack(anchor="w", padx=20, pady=(25, 18))
+
+    tabs = [
+        ("⌂", "HOME", welcome_screen, "Home"),
+        ("♫", "MUSIC", music_screen, "Music"),
+        ("⛽", "GAS", show_gas_stations, "Gas"),
+        ("⌖", "NAVIGATION", navigation_screen, "Navigation"),
+        ("⚙", "SETTINGS", settings_screen, "Settings"),
+    ]
+
+    for symbol, label, command, tab_name in tabs:
+        selected = tab_name == active_tab
+        button = tk.Button(
+            sidebar,
+            text=f"{symbol}   {label}",
+            command=command,
+            font=("Arial", 11, "bold"),
+            fg=WHITE if selected else SILVER,
+            bg="#292929" if selected else "#101010",
+            activebackground="#333333",
+            activeforeground=WHITE,
+            anchor="w",
+            padx=18,
+            pady=15,
+            bd=0,
+            relief="flat",
+            cursor="hand2"
+        )
+        button.pack(fill="x", padx=10, pady=3)
+
+    tk.Frame(sidebar, bg=DARK_GRAY, height=1).pack(
+        fill="x", padx=18, pady=(18, 12)
+    )
+    tk.Label(
+        sidebar,
+        text="LUXURY INFOTAINMENT\nVERSION 1.0",
+        font=("Arial", 8),
+        fg=GRAY,
+        bg="#101010",
+        justify="left"
+    ).pack(side="bottom", anchor="w", padx=20, pady=20)
+
+    content_frame = tk.Frame(body, bg=BLACK)
+    content_frame.pack(side="left", fill="both", expand=True)
+    return content_frame
+
 
 
 # =====================================
@@ -170,155 +252,300 @@ def startup_screen():
 
         nonlocal progress
 
-        # Slower loading animation
         progress += 1
         bar.config(width=int(progress * 3.5))
 
         if progress < 100:
-            root.after(50, animate)
+            root.after(25, animate)
         else:
             welcome_screen()
 
-    # Slight delay before loading begins
-    root.after(500, animate)
+    # 100 steps × 25 ms = approximately 2.5 seconds.
+    root.after(0, animate)
 
 
 # =====================================
+
+
+# NEARBY GAS STATION LOOKUP
+# Uses OpenStreetMap data. Station prices appear only when a station
+# has a clearly marked USD-per-gallon price; missing prices are not guessed.
+# =====================================
+
+def haversine_miles(lat1, lon1, lat2, lon2):
+    earth_radius_miles = 3958.8
+    lat1, lon1, lat2, lon2 = map(math.radians, [lat1, lon1, lat2, lon2])
+    dlat = lat2 - lat1
+    dlon = lon2 - lon1
+    a = (math.sin(dlat / 2) ** 2
+         + math.cos(lat1) * math.cos(lat2) * math.sin(dlon / 2) ** 2)
+    return 2 * earth_radius_miles * math.asin(math.sqrt(a))
+
+
+def fetch_json(url, headers=None, timeout=20):
+    request = urllib.request.Request(
+        url,
+        headers=headers or {"User-Agent": "LuxuryCarInfotainment/1.0"}
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+GAS_STATION_SEARCH_LOCATION = "Richland, Michigan, USA"
+
+
+def find_gas_stations(location_text=GAS_STATION_SEARCH_LOCATION):
+    # The search location is fixed to Richland, Michigan.
+    geocode_url = (
+        "https://nominatim.openstreetmap.org/search?"
+        + urllib.parse.urlencode({"q": location_text, "format": "json", "limit": 1})
+    )
+    places = fetch_json(geocode_url)
+    if not places:
+        raise ValueError("I couldn't find that city or ZIP code. Try another location.")
+
+    latitude = float(places[0]["lat"])
+    longitude = float(places[0]["lon"])
+
+    # Search OpenStreetMap for fuel stations within 20 km.
+    overpass_query = (
+        f'[out:json][timeout:25];'
+        f'nwr["amenity"="fuel"](around:20000,{latitude},{longitude});'
+        f'out center tags;'
+    )
+    overpass_url = "https://overpass-api.de/api/interpreter?data=" + urllib.parse.quote(overpass_query)
+    result = fetch_json(overpass_url, timeout=35)
+
+    stations = []
+    for element in result.get("elements", []):
+        tags = element.get("tags", {})
+        lat = element.get("lat")
+        lon = element.get("lon")
+        if lat is None or lon is None:
+            center = element.get("center", {})
+            lat = center.get("lat")
+            lon = center.get("lon")
+        if lat is None or lon is None:
+            continue
+
+        distance = haversine_miles(latitude, longitude, float(lat), float(lon))
+        name = tags.get("name") or tags.get("brand") or "Unnamed gas station"
+
+        # Only show a price when the map explicitly identifies USD per gallon.
+        # OpenStreetMap price coverage is incomplete, so never invent a price.
+        price_text = "Price not listed"
+        price_value = tags.get("fuel:octane_87:price") or tags.get("fuel:regular:price")
+        price_currency = (tags.get("fuel:octane_87:price:currency")
+                          or tags.get("currency"))
+        price_unit = (tags.get("fuel:octane_87:price:unit")
+                      or tags.get("fuel:regular:price:unit")
+                      or tags.get("price:unit"))
+        if price_value:
+            cleaned = str(price_value).replace("$", "").replace(",", "").strip()
+            try:
+                amount = float(cleaned)
+                is_usd = "$" in str(price_value) or str(price_currency).upper() in ("USD", "US$")
+                is_gallon = "gal" in str(price_unit).lower() or "gallon" in str(price_unit).lower()
+                if is_usd and is_gallon:
+                    price_text = f"${amount:.2f}/gal"
+            except ValueError:
+                pass
+
+        stations.append({"name": name, "distance": distance, "price": price_text})
+
+    stations.sort(key=lambda station: station["distance"])
+    return stations[:3]
+
+
+def show_gas_stations():
+    """Show gas-station results in the main content area."""
+    global current_screen
+    current_screen = "gas_stations"
+    build_app_shell("Gas")
+
+    tk.Label(
+        content_frame,
+        text="NEARBY GAS STATIONS",
+        font=("Arial", 25, "bold"),
+        fg=WHITE,
+        bg=BLACK
+    ).pack(pady=(30, 5))
+
+    tk.Label(
+        content_frame,
+        text="SEARCH AREA: RICHLAND, MICHIGAN",
+        font=("Arial", 10, "bold"),
+        fg=SILVER,
+        bg=BLACK
+    ).pack(pady=(0, 12))
+
+    status = tk.Label(
+        content_frame,
+        text="SEARCHING FOR GAS STATIONS...",
+        font=("Arial", 11),
+        fg=YELLOW,
+        bg=BLACK
+    )
+    status.pack(pady=10)
+
+    results_frame = tk.Frame(content_frame, bg=BLACK)
+    results_frame.pack(fill="both", expand=True, padx=35, pady=8)
+
+    def display_results(stations):
+        if current_screen != "gas_stations" or not status.winfo_exists():
+            return
+
+        for child in results_frame.winfo_children():
+            child.destroy()
+
+        if not stations:
+            status.config(text="NO GAS STATIONS FOUND NEAR RICHLAND", fg=SILVER)
+            return
+
+        status.config(text=f"CLOSEST {len(stations)} GAS STATIONS TO RICHLAND", fg=WHITE)
+
+        for index, station in enumerate(stations, start=1):
+            card = tk.Frame(results_frame, bg=PANEL, padx=16, pady=12)
+            card.pack(fill="x", pady=6)
+
+            top = tk.Frame(card, bg=PANEL)
+            top.pack(fill="x")
+
+            tk.Label(
+                top,
+                text=f"{index:02d}  {station['name']}",
+                font=("Arial", 12, "bold"),
+                fg=WHITE,
+                bg=PANEL,
+                anchor="w"
+            ).pack(side="left", fill="x", expand=True)
+
+            tk.Label(
+                top,
+                text=f"{station['distance']:.1f} miles",
+                font=("Arial", 11, "bold"),
+                fg=YELLOW,
+                bg=PANEL
+            ).pack(side="right")
+
+            tk.Label(
+                card,
+                text=f"Regular gas: {station['price']}",
+                font=("Arial", 10),
+                fg=SILVER,
+                bg=PANEL,
+                anchor="w"
+            ).pack(fill="x", pady=(6, 0))
+
+    def worker():
+        try:
+            stations = find_gas_stations()
+            root.after(0, lambda: display_results(stations))
+        except Exception as error:
+            message = str(error)
+
+            def show_error():
+                if current_screen == "gas_stations" and status.winfo_exists():
+                    status.config(text=f"LOOKUP FAILED: {message}", fg=YELLOW)
+
+            root.after(0, show_error)
+
+    threading.Thread(target=worker, daemon=True).start()
+
+    tk.Label(
+        content_frame,
+        text=("Distances are straight-line estimates. Prices are shown only "
+              "when verified USD-per-gallon price data is available."),
+        font=("Arial", 8),
+        fg=GRAY,
+        bg=BLACK,
+        wraplength=700,
+        justify="center"
+    ).pack(pady=(4, 15))
+
+
+# =====================================
+
 # WELCOME SCREEN
 # =====================================
 
 def welcome_screen():
-
     global current_screen
     current_screen = "home"
+    build_app_shell("Home")
 
-    clear_screen()
-    root.configure(bg=BLACK)
-
-    create_header()
-
-    main = tk.Frame(root, bg=BLACK)
-    main.place(relx=0.5, rely=0.48, anchor="center")
+    main = tk.Frame(content_frame, bg=BLACK)
+    main.place(relx=0.5, rely=0.46, anchor="center")
 
     tk.Label(
-        main,
-        text="WELCOME ABOARD",
-        font=("Arial", 38, "bold"),
-        fg=WHITE,
-        bg=BLACK
+        main, text="WELCOME ABOARD", font=("Arial", 38, "bold"),
+        fg=WHITE, bg=BLACK
     ).pack(pady=12)
 
     tk.Label(
-        main,
-        text="YOUR JOURNEY BEGINS HERE",
-        font=("Arial", 11),
-        fg=SILVER,
-        bg=BLACK
+        main, text="YOUR JOURNEY BEGINS HERE", font=("Arial", 11),
+        fg=SILVER, bg=BLACK
     ).pack(pady=5)
 
-    tk.Frame(
-        main,
-        bg=GRAY,
-        width=100,
-        height=1
-    ).pack(pady=20)
+    tk.Frame(main, bg=GRAY, width=100, height=1).pack(pady=20)
 
-    # Live clock
     clock = tk.Label(
-        main,
-        text="",
-        font=("Arial", 42, "bold"),
-        fg=WHITE,
-        bg=BLACK
+        main, text="", font=("Arial", 42, "bold"), fg=WHITE, bg=BLACK
     )
     clock.pack(pady=5)
 
     date = tk.Label(
-        main,
-        text="",
-        font=("Arial", 13),
-        fg=SILVER,
-        bg=BLACK
+        main, text="", font=("Arial", 13), fg=SILVER, bg=BLACK
     )
     date.pack(pady=5)
 
+    # Demo gauge only; it is not connected to a real vehicle fuel sensor.
+    fuel_level = 68
+    fuel_panel = tk.Frame(main, bg=PANEL, width=340, height=100)
+    fuel_panel.pack(pady=(16, 4))
+    fuel_panel.pack_propagate(False)
+
+    fuel_top = tk.Frame(fuel_panel, bg=PANEL)
+    fuel_top.pack(fill="x", padx=14, pady=(10, 5))
+    tk.Label(
+        fuel_top, text="⛽  FUEL LEVEL", font=("Arial", 10, "bold"),
+        fg=WHITE, bg=PANEL
+    ).pack(side="left")
+    tk.Label(
+        fuel_top, text=f"{fuel_level}%", font=("Arial", 11, "bold"),
+        fg=WHITE, bg=PANEL
+    ).pack(side="right")
+
+    fuel_bar = tk.Canvas(
+        fuel_panel, width=310, height=12, bg=DARK_GRAY,
+        highlightthickness=0
+    )
+    fuel_bar.pack(padx=14, pady=(2, 8))
+    fuel_bar.create_rectangle(
+        0, 0, 310 * max(0, min(fuel_level, 100)) / 100, 12,
+        fill=YELLOW if fuel_level <= 20 else WHITE, outline=""
+    )
+
     def update_time():
-
-        if current_screen != "home":
+        if current_screen != "home" or not clock.winfo_exists():
             return
-
         now = datetime.now()
-
-        clock.config(
-            text=now.strftime("%I:%M:%S %p")
-        )
-
-        date.config(
-            text=now.strftime("%A, %B %d, %Y")
-        )
-
+        clock.config(text=now.strftime("%I:%M:%S %p"))
+        date.config(text=now.strftime("%A, %B %d, %Y"))
         root.after(1000, update_time)
 
     update_time()
 
-    # Music button
-    music_button = tk.Button(
-        main,
-        text="♫    OPEN MUSIC    →",
-        font=("Arial", 15, "bold"),
-        fg=BLACK,
-        bg=WHITE,
-        activebackground=SILVER,
-        activeforeground=BLACK,
-        width=23,
-        height=2,
-        bd=0,
-        cursor="hand2",
-        command=music_screen
-    )
-    music_button.pack(pady=(25, 8))
-
-    # Navigation button
-    navigation_button = tk.Button(
-        main,
-        text="⌖    OPEN NAVIGATION    →",
-        font=("Arial", 15, "bold"),
-        fg=WHITE,
-        bg=PANEL2,
-        activebackground="#444444",
-        activeforeground=WHITE,
-        width=23,
-        height=2,
-        bd=0,
-        cursor="hand2",
-        command=navigation_screen
-    )
-    navigation_button.pack(pady=8)
-
-    # Footer
-    footer = tk.Frame(root, bg=BLACK)
-    footer.pack(side="bottom", fill="x", padx=45, pady=20)
-
-    tk.Frame(
-        footer,
-        bg=DARK_GRAY,
-        height=1
-    ).pack(fill="x", pady=10)
-
+    footer = tk.Frame(content_frame, bg=BLACK)
+    footer.pack(side="bottom", fill="x", padx=35, pady=18)
+    tk.Frame(footer, bg=DARK_GRAY, height=1).pack(fill="x", pady=10)
     tk.Label(
-        footer,
-        text="LUXURY INFOTAINMENT  •  VERSION 1.0",
-        font=("Arial", 9),
-        fg=GRAY,
-        bg=BLACK
+        footer, text="LUXURY INFOTAINMENT  •  VERSION 1.0",
+        font=("Arial", 9), fg=GRAY, bg=BLACK
     ).pack(side="left")
-
     tk.Label(
-        footer,
-        text="DESIGNED FOR THE JOURNEY",
-        font=("Arial", 9),
-        fg=GRAY,
-        bg=BLACK
+        footer, text="DESIGNED FOR THE JOURNEY",
+        font=("Arial", 9), fg=GRAY, bg=BLACK
     ).pack(side="right")
 
 
@@ -327,113 +554,56 @@ def welcome_screen():
 # =====================================
 
 def music_screen():
-
-    global current_screen
-    global selected_song_label
-
+    global current_screen, selected_song_label
     current_screen = "music"
-
-    clear_screen()
-    root.configure(bg=BLACK)
-
-    create_header()
+    build_app_shell("Music")
 
     tk.Label(
-        root,
-        text="MUSIC LIBRARY",
-        font=("Arial", 34, "bold"),
-        fg=WHITE,
-        bg=BLACK
+        content_frame, text="MUSIC LIBRARY", font=("Arial", 34, "bold"),
+        fg=WHITE, bg=BLACK
     ).pack(pady=(35, 5))
 
     tk.Label(
-        root,
-        text="CHOOSE YOUR SOUNDTRACK",
-        font=("Arial", 11),
-        fg=SILVER,
-        bg=BLACK
+        content_frame, text="CHOOSE YOUR SOUNDTRACK", font=("Arial", 11),
+        fg=SILVER, bg=BLACK
     ).pack(pady=5)
 
-    tk.Frame(
-        root,
-        bg=GRAY,
-        width=100,
-        height=1
-    ).pack(pady=20)
+    tk.Frame(content_frame, bg=GRAY, width=100, height=1).pack(pady=20)
 
-    songs = [
-        "Midnight Drive",
-        "Open Road",
-        "Night Lights",
-        "Highway Dreams"
-    ]
-
-    song_frame = tk.Frame(root, bg=BLACK)
+    songs = ["Midnight Drive", "Open Road", "Night Lights", "Highway Dreams"]
+    song_frame = tk.Frame(content_frame, bg=BLACK)
     song_frame.pack(pady=5)
 
-    for i, song in enumerate(songs):
-
-        row = tk.Frame(
-            song_frame,
-            bg=PANEL,
-            width=420,
-            height=65
-        )
+    for index, song in enumerate(songs, start=1):
+        row = tk.Frame(song_frame, bg=PANEL, width=420, height=65)
         row.pack(pady=7)
         row.pack_propagate(False)
 
         tk.Label(
-            row,
-            text=f"0{i + 1}",
-            font=("Arial", 12),
-            fg=GRAY,
-            bg=PANEL
+            row, text=f"{index:02d}", font=("Arial", 12),
+            fg=GRAY, bg=PANEL
         ).pack(side="left", padx=18)
 
         tk.Label(
-            row,
-            text=song,
-            font=("Arial", 14, "bold"),
-            fg=WHITE,
-            bg=PANEL
+            row, text=song, font=("Arial", 14, "bold"),
+            fg=WHITE, bg=PANEL
         ).pack(side="left", padx=8)
 
-        button = tk.Button(
-            row,
-            text="SELECT",
-            font=("Arial", 10, "bold"),
-            fg=BLACK,
-            bg=WHITE,
-            activebackground=SILVER,
-            bd=0,
-            cursor="hand2",
-            command=lambda s=song: select_song(s)
-        )
-        button.pack(side="right", padx=15, ipadx=10)
+        tk.Button(
+            row, text="SELECT", font=("Arial", 10, "bold"),
+            fg=BLACK, bg=WHITE, activebackground=SILVER,
+            bd=0, cursor="hand2",
+            command=lambda selected=song: select_song(selected)
+        ).pack(side="right", padx=15, ipadx=10)
 
     selected_song_label = tk.Label(
-        root,
-        text="NO TRACK SELECTED",
-        font=("Arial", 12, "bold"),
-        fg=SILVER,
-        bg=BLACK
+        content_frame, text="NO TRACK SELECTED",
+        font=("Arial", 12, "bold"), fg=SILVER, bg=BLACK
     )
     selected_song_label.pack(pady=20)
 
-    back = make_button(
-        root,
-        "←  BACK TO HOME",
-        welcome_screen
-    )
-    back.pack(pady=5)
-
-    tk.Label(
-        root,
-        text="MUSIC LIBRARY  •  PERSONAL AUDIO",
-        font=("Arial", 9),
-        fg=GRAY,
-        bg=BLACK
-    ).pack(side="bottom", pady=15)
+    if selected_song:
+        selected_song_label.config(text="NOW SELECTED: " + selected_song)
 
 
 # =====================================
@@ -441,11 +611,10 @@ def music_screen():
 # =====================================
 
 def select_song(song):
-
-    selected_song_label.config(
-        text="NOW SELECTED: " + song
-    )
-
+    global selected_song
+    selected_song = song
+    if selected_song_label is not None and selected_song_label.winfo_exists():
+        selected_song_label.config(text="NOW SELECTED: " + song)
     print("Selected song:", song)
 
 
@@ -455,45 +624,24 @@ def select_song(song):
 # =====================================
 
 def navigation_screen():
-
     global current_screen
     current_screen = "navigation"
-
-    clear_screen()
-    root.configure(bg=BLACK)
-
-    create_header()
+    build_app_shell("Navigation")
 
     tk.Label(
-        root,
-        text="NAVIGATION",
-        font=("Arial", 27, "bold"),
-        fg=WHITE,
-        bg=BLACK
+        content_frame, text="NAVIGATION", font=("Arial", 27, "bold"),
+        fg=WHITE, bg=BLACK
     ).pack(pady=(10, 2))
 
     tk.Label(
-        root,
-        text="CITY MAP  •  LOCATION OVERVIEW",
-        font=("Arial", 10),
-        fg=SILVER,
-        bg=BLACK
+        content_frame, text="CITY MAP  •  LOCATION OVERVIEW",
+        font=("Arial", 10), fg=SILVER, bg=BLACK
     ).pack(pady=5)
 
-    # Map frame
-    map_frame = tk.Frame(root, bg=BLACK)
-    map_frame.pack(
-        fill="both",
-        expand=True,
-        padx=35,
-        pady=10
-    )
+    map_frame = tk.Frame(content_frame, bg=BLACK)
+    map_frame.pack(fill="both", expand=True, padx=35, pady=10)
 
-    canvas = tk.Canvas(
-        map_frame,
-        bg="#19191B",
-        highlightthickness=0
-    )
+    canvas = tk.Canvas(map_frame, bg="#19191B", highlightthickness=0)
     canvas.pack(fill="both", expand=True)
 
     def draw_map(event=None):
@@ -868,42 +1016,133 @@ def navigation_screen():
             outline=WHITE
         )
 
-    # Redraw map when resized
+    # Redraw the map when the canvas changes size.
     canvas.bind("<Configure>", draw_map)
 
-    # Bottom information bar
-    controls = tk.Frame(root, bg=BLACK)
+    # Drag anywhere on the map to pan the map artwork.
+    pan_state = {"x": 0, "y": 0}
+
+    def start_pan(event):
+        pan_state["x"] = event.x
+        pan_state["y"] = event.y
+
+    def drag_pan(event):
+        dx = event.x - pan_state["x"]
+        dy = event.y - pan_state["y"]
+        canvas.move("all", dx, dy)
+        pan_state["x"] = event.x
+        pan_state["y"] = event.y
+
+    canvas.bind("<ButtonPress-1>", start_pan)
+    canvas.bind("<B1-Motion>", drag_pan)
+
+    controls = tk.Frame(content_frame, bg=BLACK)
     controls.pack(fill="x", padx=40, pady=10)
 
     tk.Label(
-        controls,
-        text="● CURRENT LOCATION",
-        font=("Arial", 10, "bold"),
-        fg=WHITE,
-        bg=BLACK
+        controls, text="● CURRENT LOCATION", font=("Arial", 10, "bold"),
+        fg=WHITE, bg=BLACK
     ).pack(side="left")
 
     tk.Label(
-        controls,
-        text="MAP VIEW  •  CITY OVERVIEW",
-        font=("Arial", 9),
-        fg=GRAY,
-        bg=BLACK
+        controls, text="MAP VIEW  •  CITY OVERVIEW", font=("Arial", 9),
+        fg=GRAY, bg=BLACK
     ).pack(side="left", padx=25)
 
-    tk.Button(
-        controls,
-        text="← BACK TO HOME",
-        font=("Arial", 11, "bold"),
-        fg=WHITE,
-        bg=PANEL2,
-        activebackground="#444444",
-        bd=0,
-        width=18,
-        height=2,
-        cursor="hand2",
-        command=welcome_screen
+    tk.Label(
+        controls, text="DRAG MAP TO PAN", font=("Arial", 9, "bold"),
+        fg=SILVER, bg=BLACK
     ).pack(side="right")
+
+
+# =====================================
+# SETTINGS SCREEN
+# =====================================
+
+def settings_screen():
+    global current_screen
+    current_screen = "settings"
+    build_app_shell("Settings")
+
+    tk.Label(
+        content_frame,
+        text="SETTINGS",
+        font=("Arial", 30, "bold"),
+        fg=WHITE,
+        bg=BLACK
+    ).pack(pady=(35, 8))
+
+    tk.Label(
+        content_frame,
+        text="PERSONALIZE YOUR INFOTAINMENT DISPLAY",
+        font=("Arial", 10),
+        fg=SILVER,
+        bg=BLACK
+    ).pack(pady=(0, 25))
+
+    display_panel = tk.Frame(content_frame, bg=PANEL, padx=22, pady=18)
+    display_panel.pack(fill="x", padx=45, pady=8)
+
+    tk.Label(
+        display_panel,
+        text="DISPLAY",
+        font=("Arial", 13, "bold"),
+        fg=WHITE,
+        bg=PANEL
+    ).pack(anchor="w")
+
+    tk.Label(
+        display_panel,
+        text="Toggle between fullscreen and windowed mode.",
+        font=("Arial", 10),
+        fg=SILVER,
+        bg=PANEL
+    ).pack(anchor="w", pady=(5, 12))
+
+    def toggle_fullscreen():
+        is_fullscreen = bool(root.attributes("-fullscreen"))
+        root.attributes("-fullscreen", not is_fullscreen)
+        fullscreen_button.config(
+            text="SWITCH TO WINDOWED MODE" if not is_fullscreen
+            else "SWITCH TO FULLSCREEN"
+        )
+
+    fullscreen_button = tk.Button(
+        display_panel,
+        text="SWITCH TO WINDOWED MODE" if root.attributes("-fullscreen")
+        else "SWITCH TO FULLSCREEN",
+        command=toggle_fullscreen,
+        font=("Arial", 10, "bold"),
+        fg=BLACK,
+        bg=WHITE,
+        activebackground=SILVER,
+        bd=0,
+        padx=14,
+        pady=9,
+        cursor="hand2"
+    )
+    fullscreen_button.pack(anchor="w")
+
+    about_panel = tk.Frame(content_frame, bg=PANEL, padx=22, pady=18)
+    about_panel.pack(fill="x", padx=45, pady=8)
+
+    tk.Label(
+        about_panel,
+        text="ABOUT THIS SYSTEM",
+        font=("Arial", 13, "bold"),
+        fg=WHITE,
+        bg=PANEL
+    ).pack(anchor="w")
+
+    tk.Label(
+        about_panel,
+        text="Luxury Car Infotainment  •  Version 1.0\nBlack & white interface",
+        font=("Arial", 10),
+        fg=SILVER,
+        bg=PANEL,
+        justify="left"
+    ).pack(anchor="w", pady=(7, 0))
+
 
 
 # =====================================
